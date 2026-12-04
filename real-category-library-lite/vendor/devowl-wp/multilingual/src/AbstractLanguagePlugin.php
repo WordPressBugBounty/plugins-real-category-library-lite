@@ -62,6 +62,12 @@ abstract class AbstractLanguagePlugin
     protected $lockCurrentTranslations = \false;
     protected $translateArrayCache = [];
     /**
+     * Locales whose temporary MO already received HTML gettext splits this request.
+     *
+     * @var array<string, true>
+     */
+    protected $splitTranslationEntriesLocalesDone = [];
+    /**
      * C'tor.
      *
      * @param string $domain Original text domain where `post_title` and so on are translated
@@ -417,15 +423,51 @@ abstract class AbstractLanguagePlugin
         if (\count($this->getActiveLanguages()) < 2) {
             return $content;
         }
-        // Snapshot current translations
         $useLocale = empty($locale) ? $this->getCurrentLanguageFallback() : $locale;
-        // Snapshot default language for `findI18nKeyOfTranslation`
-        $this->createTemporaryTextDomain($this->getDefaultLanguage(), \true);
-        $this->snapshotCurrentTranslations(\true);
-        $this->createTemporaryTextDomain($useLocale, \true);
         $cache =& $this->translateArrayCache[$useLocale];
         if (!\is_array($cache)) {
             $cache = [];
+        }
+        // Skip temporary-domain / TranslatePress setup when every leaf string is already cached.
+        // Probe without mutating so a partial miss does not mix translated and source values.
+        $hasUncached = \false;
+        Utils::expandKeys($content, $skipKeys, function ($key, &$value) use(&$cache, &$hasUncached) {
+            if (\is_string($value) && !empty($value) && !\is_numeric($value) && !isset($cache[$value])) {
+                $hasUncached = \true;
+            }
+            return \true;
+        });
+        if (!$hasUncached) {
+            Utils::expandKeys($content, $skipKeys, function ($key, &$value) use(&$cache) {
+                if (\is_string($value) && !empty($value) && !\is_numeric($value) && isset($cache[$value])) {
+                    $value = $cache[$value];
+                }
+                return \true;
+            });
+            return $content;
+        }
+        // Default-language MO snapshot for `findI18nKeyOfTranslation`. Keep it for the request:
+        // force+unset on every call made TranslatePress re-run `translate_page` for HTML splits.
+        $defaultLanguage = $this->getDefaultLanguage();
+        $defaultWpLocale = $this->getWordPressCompatibleLanguageCode($defaultLanguage);
+        if (!isset($this->currentTranslationEntries) || ($this->currentTranslationEntries['locale'] ?? '') !== $defaultWpLocale) {
+            $this->createTemporaryTextDomain($defaultLanguage, \true);
+            $this->snapshotCurrentTranslations(\true);
+        }
+        $this->createTemporaryTextDomain($useLocale, \true);
+        // Target-locale MO only: keep HTML gettext fragments resolvable via `_x()` without
+        // re-running the heavy TranslatePress split when creating the default-language domain.
+        // Run once per locale per request — the shared MO cache keeps the split entries.
+        if ($this->temporaryTextDomain !== null && \strtolower($this->temporaryTextDomain->getLocale()) !== \strtolower($defaultWpLocale)) {
+            $tdLocaleKey = \strtolower($this->temporaryTextDomain->getLocale());
+            if (!isset($this->splitTranslationEntriesLocalesDone[$tdLocaleKey])) {
+                $entries = $this->temporaryTextDomain->getEntries();
+                if (\count($entries) > 0) {
+                    $this->splitTranslationEntries($entries);
+                    $this->temporaryTextDomain->setEntries($entries);
+                }
+                $this->splitTranslationEntriesLocalesDone[$tdLocaleKey] = \true;
+            }
         }
         $expandedContent = Utils::expandKeys($content, $skipKeys, function ($key, &$value) use(&$cache) {
             if (\is_string($value) && !empty($value) && !\is_numeric($value) && isset($cache[$value])) {
@@ -441,9 +483,8 @@ abstract class AbstractLanguagePlugin
             }
         });
         $this->translateStrings($referenceMap, $useLocale, $context);
-        // Teardown
-        $this->teardownTemporaryTextDomain();
-        $this->unsetCurrentTranslations();
+        // Keep the temporary text domain for the rest of the request so repeated
+        // `translateArray` calls for the same locale can reuse it (see createTemporaryTextDomain).
         return $content;
     }
     /**
@@ -553,12 +594,31 @@ abstract class AbstractLanguagePlugin
         // Switch to other language
         $currentLanguage = $this->getCurrentLanguageFallback();
         $this->localesBeforeSwitch[] = $currentLanguage;
-        $teardownTd = $this->createTemporaryTextDomain($locale);
+        // Leftover TD from `translateArray` may be another locale. Stack a nested TemporaryTextDomain
+        // (hooks track previousActiveLocale) instead of tearing the outer down — nested language
+        // loops during post copy must restore the caller's domain afterward.
+        $outerTd = $this->temporaryTextDomain;
+        $needsNestedTd = $outerTd !== null && \strtolower($outerTd->getLocale()) !== \strtolower($this->getWordPressCompatibleLanguageCode($locale));
+        $createdTd = \false;
+        if ($needsNestedTd) {
+            // Detach the plugin pointer so createTemporaryTextDomain does not force-teardown outer.
+            // Outer filters stay registered; the new TD becomes currentlyActiveLocale on top.
+            $this->temporaryTextDomain = null;
+            $createdTd = $this->createTemporaryTextDomain($locale, \false);
+            if (!$createdTd) {
+                $this->temporaryTextDomain = $outerTd;
+            }
+        } else {
+            $createdTd = $this->createTemporaryTextDomain($locale, \false);
+        }
         $this->switch($locale);
         $result = \call_user_func($callback, $locale, $currentLanguage, $this->temporaryTextDomain);
-        // Restore to previous
-        if ($teardownTd) {
+        if ($createdTd) {
             $this->teardownTemporaryTextDomain();
+            // Reattach outer after nested teardown restored it in TemporaryTextDomain's static stack.
+            if ($needsNestedTd && $outerTd !== null) {
+                $this->temporaryTextDomain = $outerTd;
+            }
         }
         $this->switch($currentLanguage);
         \array_pop($this->localesBeforeSwitch);
@@ -572,12 +632,20 @@ abstract class AbstractLanguagePlugin
      */
     public function createTemporaryTextDomain($locale, $force = \false)
     {
-        if ($this->temporaryTextDomain !== null && !$force) {
-            return \false;
+        $useLocale = $this->getWordPressCompatibleLanguageCode($locale);
+        if ($this->temporaryTextDomain !== null) {
+            // Same locale: reuse even under force (avoids filter churn on repeated translateArray).
+            if (\strtolower($this->temporaryTextDomain->getLocale()) === \strtolower($useLocale)) {
+                return \false;
+            }
+            if (!$force) {
+                return \false;
+            }
+            // force + different locale: drop the previous domain so gettext filters do not stack.
+            $this->teardownTemporaryTextDomain();
         }
         if ($this->moFile !== null) {
             $isLocalePotFile = \false;
-            $useLocale = $this->getWordPressCompatibleLanguageCode($locale);
             $overrideClassInstance = $this->getOverrideClassInstance();
             $potLanguages = [];
             $mofile = \sprintf($this->moFile, $useLocale);
@@ -678,7 +746,9 @@ abstract class AbstractLanguagePlugin
          */
         $translationEntriesToSplit = [];
         foreach ($entriesToSplit as $key => $translation) {
-            if (\strpos($key, '<') !== \false && \count($translation->translations) > 0 && (\count($translation->references) === 0 || $translation->references[0] !== self::MARKER_SPLIT_TRANSLATION_ENTRY)) {
+            // Allow empty msgstr (POT / default-language catalogs): we still need msgid HTML
+            // splits so TranslatePress fragments resolve via findI18nKeyOfTranslation.
+            if (\strpos($key, '<') !== \false && (\count($translation->references) === 0 || $translation->references[0] !== self::MARKER_SPLIT_TRANSLATION_ENTRY)) {
                 $translationEntriesToSplit[$key] = $translation;
             }
         }
@@ -688,7 +758,7 @@ abstract class AbstractLanguagePlugin
         foreach ($translationEntriesToSplit as $key => $entry) {
             if (isset($this->splitTranslationEntriesCache[$entry])) {
                 foreach ($this->splitTranslationEntriesCache[$entry] as $splitEntry) {
-                    $entriesToSplit[$splitEntry->key()] = $splitEntry;
+                    $this->mergeSplitTranslationEntry($entriesToSplit, $splitEntry);
                 }
                 continue;
             }
@@ -711,14 +781,19 @@ abstract class AbstractLanguagePlugin
                 if ($entry->is_plural) {
                     $translateableStringsPlural = $translateableStrings[$entry->plural] ?? [];
                 }
+                // POT / default-language entries often have an empty msgstr. Mirror msgid splits so
+                // TranslatePress HTML parts still resolve via findI18nKeyOfTranslation + context.
+                $translations = \count($entry->translations) > 0 ? $entry->translations : [''];
                 $translateableStringsTranslations = [];
-                foreach ($entry->translations as $translation) {
+                foreach ($translations as $translation) {
                     $translateableStringsTranslation = $translateableStrings[$translation] ?? [];
                     if (\count($translateableStringsTranslation) === \count($translateableStringsSingular)) {
                         $translateableStringsTranslations[] = $translateableStringsTranslation;
+                    } elseif (($translation === '' || $translation === null || $translation === $entry->singular) && \count($translateableStringsSingular) > 1) {
+                        $translateableStringsTranslations[] = $translateableStringsSingular;
                     }
                 }
-                if (($translateableStringsPlural === null || \count($translateableStringsSingular) === \count($translateableStringsPlural)) && \count($translateableStringsTranslations) === \count($entry->translations)) {
+                if (($translateableStringsPlural === null || \count($translateableStringsSingular) === \count($translateableStringsPlural)) && \count($translateableStringsTranslations) === \count($translations)) {
                     foreach ($translateableStringsSingular as $idx => $translateableStringSingular) {
                         // Skip printf like `%s` or `%d` or `%f` etc. and `%1$s`
                         if (\strpos($translateableStringSingular, '%') === 0 && \preg_match('/^%[0-9]*\\$?[sdif]$/', $translateableStringSingular)) {
@@ -733,7 +808,7 @@ abstract class AbstractLanguagePlugin
                         $newEntry->translations = \array_column($translateableStringsTranslations, $idx);
                         $newEntry->context = $entry->context;
                         $newEntry->references[0] = self::MARKER_SPLIT_TRANSLATION_ENTRY;
-                        $entriesToSplit[$newEntry->key()] = $newEntry;
+                        $this->mergeSplitTranslationEntry($entriesToSplit, $newEntry);
                         $cacheResult[] = $newEntry;
                     }
                 }
@@ -742,26 +817,72 @@ abstract class AbstractLanguagePlugin
         }
     }
     /**
+     * Merge a split fragment into the catalog without letting POT / empty-msgstr identity
+     * fragments overwrite an already-translated entry with the same key.
+     *
+     * @param Translation_Entry[] $entriesToSplit
+     * @param Translation_Entry $splitEntry
+     */
+    private function mergeSplitTranslationEntry(&$entriesToSplit, $splitEntry)
+    {
+        $key = $splitEntry->key();
+        $existing = $entriesToSplit[$key] ?? null;
+        if ($existing !== null && $this->translationEntryHasUsableTranslation($existing)) {
+            return;
+        }
+        $entriesToSplit[$key] = $splitEntry;
+    }
+    /**
+     * Whether a catalog entry carries at least one non-empty, non-identity translation.
+     *
+     * @param Translation_Entry $entry
+     */
+    private function translationEntryHasUsableTranslation($entry)
+    {
+        if (!isset($entry->translations) || \count($entry->translations) === 0) {
+            return \false;
+        }
+        foreach ($entry->translations as $translation) {
+            if ($translation !== '' && $translation !== null && $translation !== $entry->singular) {
+                return \true;
+            }
+        }
+        return \false;
+    }
+    /**
      * Snapshot the current translations.
      *
      * @param boolean $force
      */
     public function snapshotCurrentTranslations($force = \false)
     {
-        if (!isset($this->currentTranslationEntries) && !$this->lockCurrentTranslations || $force) {
-            $teardownTd = \false;
-            if ($this->temporaryTextDomain === null) {
-                $teardownTd = $this->createTemporaryTextDomain($this->getCurrentLanguageFallback());
-            }
-            $this->currentTranslationEntries = ['locale' => $this->temporaryTextDomain->getLocale(), 'items' => $this->temporaryTextDomain->getEntries(), 'mode' => 'temporaryTextDomain'];
-            // Allow to add additional entries by splitting them
-            $this->splitTranslationEntries($this->currentTranslationEntries['items']);
+        // Locked catalogs (e.g. `withSourceTranslationCatalog`) stay pinned until unlocked.
+        // Check before creating a temporary text domain — otherwise a lock early-return leaves a
+        // source-locale domain that `switchToLanguage` will not replace (`force` false).
+        if (!$force && $this->lockCurrentTranslations) {
+            return \false;
+        }
+        $teardownTd = \false;
+        if ($this->temporaryTextDomain === null) {
+            $teardownTd = $this->createTemporaryTextDomain($this->getCurrentLanguageFallback());
+        }
+        if (!$force && isset($this->currentTranslationEntries) && ($this->currentTranslationEntries['locale'] ?? null) === $this->temporaryTextDomain->getLocale()) {
+            // Reuse when locale matches; rebuild when another path left a different locale snapshotted
+            // (e.g. `translateArray` keeps the default-language snapshot for the request).
             if ($teardownTd) {
                 $this->teardownTemporaryTextDomain();
             }
-            return \true;
+            return \false;
         }
-        return \false;
+        // Drop previous SplObjectStorage keys so forced/mismatched rebuilds do not retain dead entries.
+        $this->splitTranslationEntriesCache = new SplObjectStorage();
+        $this->currentTranslationEntries = ['locale' => $this->temporaryTextDomain->getLocale(), 'items' => $this->temporaryTextDomain->getEntries(), 'mode' => 'temporaryTextDomain'];
+        // Allow to add additional entries by splitting them
+        $this->splitTranslationEntries($this->currentTranslationEntries['items']);
+        if ($teardownTd) {
+            $this->teardownTemporaryTextDomain();
+        }
+        return \true;
     }
     /**
      * Unset current translations.

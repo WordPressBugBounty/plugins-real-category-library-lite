@@ -251,6 +251,18 @@ class TemporaryTextDomain
         return isset($this->pomo) ? $this->pomo->entries : [];
     }
     /**
+     * Replace translation entries (e.g. after HTML gettext splits were added).
+     *
+     * @param array<string, \Translation_Entry> $entries
+     */
+    public function setEntries($entries)
+    {
+        if ($this->pomo === null) {
+            return;
+        }
+        $this->pomo->entries = $entries;
+    }
+    /**
      * Getter.
      *
      * @codeCoverageIgnore
