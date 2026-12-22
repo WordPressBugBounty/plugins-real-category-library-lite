@@ -1,5 +1,5 @@
 <?php
-// Cachebusters generated on 2026-12-03 10:25:04
+// Cachebusters generated on 2026-12-22 08:40:28
 return [
 	'@ant-design/icons' => '6.2.5',
 	'antd' => '6.3.7',

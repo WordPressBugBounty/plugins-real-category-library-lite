@@ -1,8 +1,8 @@
 <?php
-// Cachebusters generated on 2026-12-03 10:25:14
+// Cachebusters generated on 2026-12-22 08:40:42
 return [
 	'src/public/dist/admin.css'=> '317f073b84356cd2ad9f215564139766',
-	'src/public/dist/admin.css.map'=> 'b5e6cb90ef02cf34fa1ec96ba0946d55',
+	'src/public/dist/admin.css.map'=> '467856fcfd6d73f8572ed2831b751a16',
 	'src/public/dist/admin.lite.js'=> '4032d5a6131f529898b889c22b499443',
 	'src/public/dist/admin.lite.js.map'=> '4a15b9ae4de396bb02ba04bdb35ddade',
 	'src/public/dist/admin.lite.js.pot'=> 'da37cc7d52f31754bad1cd257d8494ad',
@@ -12,7 +12,7 @@ return [
 	'src/public/dist/i18n-dependency-map-default-lite.json'=> '99914b932bd37a50b983c5e7c90ae93b',
 	'src/public/dist/i18n-dependency-map-default-pro.json'=> '99914b932bd37a50b983c5e7c90ae93b',
 	'src/public/dist/options.css'=> '7366a1209a477b41c56bb0ea30681ee8',
-	'src/public/dist/options.css.map'=> '87c12a3e389ca5bbb95dbddf8760a465',
+	'src/public/dist/options.css.map'=> '429e59552b69af0c3fd2a5f58a38fb48',
 	'src/public/dist/options.lite.js'=> 'a43b9fd146bae91eb900575fa62b3d33',
 	'src/public/dist/options.lite.js.map'=> '9652af449b6bf97b9b094c4e4e6e37b9',
 	'src/public/dist/options.lite.js.pot'=> '3de56e76915f85fab50c5f1d33b2501d',
